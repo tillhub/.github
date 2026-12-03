@@ -28,10 +28,39 @@ The type is one of `feat`, `fix`, `perf`, `chore`, `refactor`, `docs`, `test`, `
 
 The type matters because a squash merge of a pull request with several commits uses the title as the commit message. Repositories that release with semantic-release read the type from that commit to decide whether to publish a version, and which one. A title without a type publishes nothing in those repositories, so the change is not deployed.
 
+### Breaking changes
+
+Do not mark a breaking change with `!` after the type, as in `feat!: drop the v1 endpoint`. The default semantic-release preset does not read the `!`, so it treats the commit as untyped and publishes nothing. Instead, add a footer that starts with `BREAKING CHANGE:` to the commit message, for example in the commit message box that GitHub shows when you squash and merge. semantic-release then publishes a major version.
+
 ### Using a different template in one repository
 
 Add `.github/pull_request_template.md` to that repository. GitHub then uses it instead of this one. Use `##` headings for its sections, so tooling can tell them apart.
 
+## Pull request check
+
+[`.github/workflows/pr-description-check.yml`](.github/workflows/pr-description-check.yml) checks the title and description of a pull request. It runs on this repository's own pull requests, and in every repository where an organization ruleset requires it.
+
+### Title
+
+- In a repository that releases with semantic-release, a title without a type fails the check. A repository counts as one when its root has a `.releaserc` or `release.config.*` file, or its `package.json` mentions `semantic-release`. In other repositories a missing type is a warning.
+- GitHub's own `Revert "…"` titles pass.
+- A title without a Jira key, such as `UNTIL-1234`, gets a warning, not a failure.
+
+### Description
+
+- The check uses the repository's own pull request template if it has one, in `.github/`, the root or `docs/`. Otherwise it uses the default template in this repository.
+- Every `##` section of that template must be in the description, except the checklist and sections marked optional. A heading also counts when it shares a word with the template's heading, so `## Testing` satisfies `## Test Plan`.
+- Each of those sections must hold at least three letters or digits of your own. HTML comments, lines copied unchanged from the template and checkbox markers do not count, so ticking a template box on its own leaves the section empty. `None` and `N/A` are accepted.
+- Across those sections there must be at least 40 letters or digits. Links do not count.
+
+The check skips pull requests opened by bots, such as Dependabot, and merge queue runs.
+
+### Running the check again
+
+GitHub runs the check when a pull request is opened or reopened, and when commits are pushed to it. Editing the title or description does not run it again. After you fix them, open the failed check and click **Re-run jobs**. The check always reads the current title and description.
+
 ## Changing these defaults
 
 Open a pull request against this repository. A change here affects every repository in the organization, so describe the reason in the PR.
+
+The check keeps its own copy of the default template. When you change `.github/PULL_REQUEST_TEMPLATE.md`, make the same change to the copy in `.github/workflows/pr-description-check.yml` in the same pull request.

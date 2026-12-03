@@ -1,0 +1,182 @@
+name: PR description check
+
+# Required on every repository by the org ruleset "PR description check".
+# GitHub runs ruleset workflows only on pull_request opened/synchronize/reopened
+# and merge_group; any types: filter here would be ignored.
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-description:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the PR description against the template
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            // Runs inside actions/github-script: github, context, core are provided.
+            if (context.eventName === 'merge_group') { core.info('Merge queue run, nothing to check.'); return; }
+
+            const { owner, repo } = context.repo;
+            const number = context.payload.pull_request.number;
+            // Re-runs replay the original event, so always read the live PR.
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+
+            if (pr.user.type === 'Bot' || pr.user.login.endsWith('[bot]')) {
+              core.info(`Author ${pr.user.login} is a bot, skipping.`);
+              return;
+            }
+
+            // Keep identical to .github/PULL_REQUEST_TEMPLATE.md in this repository.
+            const DEFAULT_TEMPLATE = `
+            <!-- PR title: type(JIRA-KEY): short description, for example "feat(UNTIL-1234): retry failed order exports".
+            A squash merge uses the title as the commit message, and the type decides whether a release is published.
+            Types: feat, fix, perf, chore, refactor, docs, test, ci, build, style, revert. -->
+
+            ## Jira Ticket
+            [UNTIL-XXXX](https://unz.atlassian.net/browse/UNTIL-XXXX)
+
+            ## Summary
+            <!-- What this PR does and why, in 2–4 sentences or bullets. -->
+
+            ## Changes
+            <!-- One bullet per meaningful change. Name the components, services or modules affected. -->
+            -
+
+            ## User Journey / Data Flow (optional)
+            <!-- A Mermaid diagram of the user journey or data flow, when it helps reviewers follow the change. Delete this section if it does not apply. -->
+
+            ## Acceptance Criteria Coverage
+            <!-- Copy the ticket's acceptance criteria and tick the ones this PR covers. Write "N/A" for purely technical work. -->
+            - [ ] AC 1:
+            - [ ] AC 2:
+
+            ## Test Plan
+            <!-- What you ran and the result: commands, environment (INT/TEST), manual steps. -->
+            - [ ] Unit tests added / updated
+            - [ ] Integration tests added / updated
+
+            ## Risks / Rollout
+            <!-- Migrations, feature flags, breaking changes, how to roll back. Write "None" if none. -->
+
+            ## Checklist
+            - [ ] No secrets, PII or customer data in the diff or description
+            `;
+            const OPTIONAL = /checklist|optional/i;
+            const stripComments = (s) => (s || '').replace(/<!--[\s\S]*?-->/g, '');
+            const squash = (s) => s.replace(/\s+/g, '');
+            // Ticking a box the template already has adds no evidence, so compare boxes as unticked.
+            const norm = (s) => squash(s).replace(/^([-*+])\[[xX]\]/, '$1[]');
+            const alnum = (s) => (s.replace(/https?:\/\/\S+/g, '').match(/[\p{L}\p{N}]/gu) || []).length;
+            const words = (s) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && w !== 'and');
+            const sameWord = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
+
+            // Split markdown into level-1/2 sections: [{ heading, content }].
+            function sections(md) {
+              const out = [];
+              let cur = null;
+              for (const line of md.split(/\r?\n/)) {
+                const m = line.match(/^\s{0,3}#{1,2}\s+(.+?)\s*#*\s*$/);
+                if (m) { cur = { heading: m[1], content: '' }; out.push(cur); }
+                else if (cur) cur.content += line + '\n';
+              }
+              return out;
+            }
+
+            // The repo's own template wins, as it does in GitHub's UI.
+            async function repoTemplate() {
+              const names = ['pull_request_template.md', 'PULL_REQUEST_TEMPLATE.md'];
+              const dirs = ['.github/', '', 'docs/'];
+              for (const dir of dirs) for (const name of names) {
+                try {
+                  const { data } = await github.rest.repos.getContent({ owner, repo, path: dir + name, ref: pr.base.repo.default_branch });
+                  if (data && data.content) return { path: dir + name, text: Buffer.from(data.content, 'base64').toString('utf8') };
+                } catch (e) { if (e.status !== 404) throw e; }
+              }
+              return null;
+            }
+
+            // semantic-release reads the commit type to decide the version. A failed lookup counts as "no".
+            async function usesSemanticRelease() {
+              const ref = pr.base.ref;
+              try {
+                const { data: root } = await github.rest.repos.getContent({ owner, repo, path: '', ref });
+                if (!Array.isArray(root)) return false;
+                const names = root.map((e) => e.name);
+                if (names.some((n) => /^\.releaserc(\.(json|ya?ml|js|cjs|mjs))?$/.test(n) || /^release\.config\.(js|cjs|mjs|ts)$/.test(n))) return true;
+                if (!names.includes('package.json')) return false;
+                const { data: pkg } = await github.rest.repos.getContent({ owner, repo, path: 'package.json', ref });
+                return /"(semantic-release|@semantic-release\/[^"]+)"/.test(Buffer.from(pkg.content || '', 'base64').toString('utf8'));
+              } catch (e) {
+                core.info(`Could not tell whether this repository uses semantic-release: ${e.message}`);
+                return false;
+              }
+            }
+
+            const problems = [];
+
+            // A squash merge of several commits uses the PR title as the commit message.
+            const TYPES = ['feat', 'fix', 'perf', 'chore', 'refactor', 'docs', 'test', 'ci', 'build', 'style', 'revert'];
+            const EXAMPLE = '"feat(UNTIL-1234): retry failed order exports"';
+            const title = pr.title || '';
+            const typed = new RegExp(`^(${TYPES.join('|')})(\\([^()]+\\))?: \\S`).test(title) || /^Revert "/.test(title);
+            if (!typed) {
+              const bang = new RegExp(`^(${TYPES.join('|')})(\\([^()]+\\))?!: `).test(title);
+              const msg = bang
+                ? `The PR title uses "!" after the type. semantic-release's default preset does not read it, so the commit counts as untyped. Drop the "!" and describe the breaking change in a "BREAKING CHANGE:" footer.`
+                : `The PR title has no type. Write it as "type(JIRA-KEY): short description", for example ${EXAMPLE}. Types: ${TYPES.join(', ')}.`;
+              if (await usesSemanticRelease()) {
+                problems.push(`${msg} This repository releases with semantic-release, and a squash merge uses the title as the commit message, so this title would publish nothing.`);
+              } else {
+                core.warning(msg);
+              }
+            }
+            if (!/\b[A-Z][A-Z0-9]+-\d+\b/.test(title)) {
+              core.warning(`No Jira key in the PR title. Put it in the scope, for example ${EXAMPLE}.`);
+            }
+
+            const tpl = await repoTemplate();
+            const tplSections = sections(stripComments(tpl ? tpl.text : DEFAULT_TEMPLATE));
+            // Lines the template already contains do not count as the author's text.
+            const tplLines = {};
+            for (const s of tplSections) tplLines[s.heading.toLowerCase()] = new Set(s.content.split('\n').map(norm).filter(Boolean));
+            let required = tplSections.map((s) => s.heading).filter((h) => !OPTIONAL.test(h));
+            if (!required.length) required = sections(stripComments(DEFAULT_TEMPLATE)).map((s) => s.heading).filter((h) => !OPTIONAL.test(h));
+            core.info(`${tpl ? `Using this repository's template ${tpl.path}` : 'Using the organization default template'}: ${required.join(', ')}`);
+
+            const have = sections(stripComments(pr.body));
+            const sectionProblems = [];
+            let total = 0;
+            for (const req of required) {
+              const keys = words(req);
+              const hit = have.find((s) => s.heading.toLowerCase() === req.toLowerCase())
+                || have.find((s) => words(s.heading).some((w) => keys.some((k) => sameWord(w, k))));
+              if (!hit) { sectionProblems.push(`Missing section "## ${req}".`); continue; }
+              const known = tplLines[req.toLowerCase()] || new Set();
+              const text = hit.content.split('\n')
+                .filter((l) => squash(l) && !known.has(norm(l)))
+                .map((l) => l.replace(/^\s*[-*+]\s*(\[[ xX]\])?\s*/, ''))
+                .join('\n').trim();
+              const n = alnum(text);
+              total += n;
+              if (n < 3 && !/^\s*(n\/a|none)\s*\.?\s*$/i.test(text)) sectionProblems.push(`Section "## ${hit.heading}" is empty or still the template text.`);
+            }
+            if (!sectionProblems.length && total < 40) sectionProblems.push('The description is too short. Say what changed and why.');
+            problems.push(...sectionProblems);
+
+            if (problems.length) {
+              core.setFailed([
+                'This PR does not follow the template:',
+                ...problems.map((p) => `- ${p}`),
+                '',
+                'Edit the title or description, then open this check and click "Re-run jobs". Editing alone does not re-run it.',
+                'Template and rules: https://github.com/tillhub/.github#readme',
+              ].join('\n'));
+            } else {
+              core.info('PR title and description follow the template.');
+            }
