@@ -49,8 +49,9 @@ Add `.github/pull_request_template.md` to that repository. GitHub then uses it i
 ### Description
 
 - The check uses the repository's own pull request template if it has one, in `.github/`, the root or `docs/`. Otherwise it uses the default template in this repository.
-- Every `##` section of that template must be in the description, except the checklist and sections marked optional. A heading also counts when it shares a word with the template's heading, so `## Testing` satisfies `## Test Plan`.
-- Each of those sections must hold at least three letters or digits of your own. HTML comments, lines copied unchanged from the template and checkbox markers do not count, so ticking a template box on its own leaves the section empty. `None` and `N/A` are accepted.
+- Every `##` section of that template must be in the description, except the checklist and sections marked optional. Only `##` headings start a section, and headings inside code blocks are ignored.
+- A heading also counts when it shares a word with the template's heading, so `## Testing` satisfies `## Test Plan`. Each section of the description counts for one template heading only.
+- Each of those sections must hold at least three letters or digits of your own. HTML comments, lines copied unchanged from the template, checkbox markers and the lines that open and close a code block do not count, so ticking a template box on its own leaves the section empty. `None` and `N/A` are accepted.
 - Across those sections there must be at least 40 letters or digits. Links do not count.
 
 The check skips pull requests opened by bots, such as Dependabot, and merge queue runs.

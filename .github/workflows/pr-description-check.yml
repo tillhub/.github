@@ -76,14 +76,26 @@ jobs:
             const words = (s) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && w !== 'and');
             const sameWord = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
 
-            // Split markdown into level-1/2 sections: [{ heading, content }].
+            const FENCE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+
+            // Split markdown into "##" sections: [{ heading, content }]. "#" and "###" headings are not sections.
+            // Lines inside a fenced code block stay in the current section, so a "## ..." line in a snippet
+            // does not start a new one.
             function sections(md) {
               const out = [];
               let cur = null;
+              let fence = null;
               for (const line of md.split(/\r?\n/)) {
-                const m = line.match(/^\s{0,3}#{1,2}\s+(.+?)\s*#*\s*$/);
-                if (m) { cur = { heading: m[1], content: '' }; out.push(cur); }
-                else if (cur) cur.content += line + '\n';
+                const f = line.match(FENCE);
+                if (fence) {
+                  if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !f[2].trim()) fence = null;
+                } else if (f) {
+                  fence = f[1];
+                } else {
+                  const m = line.match(/^\s{0,3}##\s+(.+?)\s*#*\s*$/);
+                  if (m) { cur = { heading: m[1], content: '' }; out.push(cur); continue; }
+                }
+                if (cur) cur.content += line + '\n';
               }
               return out;
             }
@@ -143,23 +155,46 @@ jobs:
             const tpl = await repoTemplate();
             const tplSections = sections(stripComments(tpl ? tpl.text : DEFAULT_TEMPLATE));
             // Lines the template already contains do not count as the author's text.
-            const tplLines = {};
-            for (const s of tplSections) tplLines[s.heading.toLowerCase()] = new Set(s.content.split('\n').map(norm).filter(Boolean));
+            const tplLines = new Map();
+            for (const s of tplSections) tplLines.set(s.heading.toLowerCase(), new Set(s.content.split('\n').map(norm).filter(Boolean)));
             let required = tplSections.map((s) => s.heading).filter((h) => !OPTIONAL.test(h));
             if (!required.length) required = sections(stripComments(DEFAULT_TEMPLATE)).map((s) => s.heading).filter((h) => !OPTIONAL.test(h));
             core.info(`${tpl ? `Using this repository's template ${tpl.path}` : 'Using the organization default template'}: ${required.join(', ')}`);
 
             const have = sections(stripComments(pr.body));
+
+            // Give each required heading its own section of the description, so one section never counts twice.
+            // Exact names first. Then a section that shares a word with the heading, such as "Testing" for
+            // "Test Plan", unless the section is named after another heading of the template.
+            const tplNames = new Set(tplSections.map((s) => s.heading.toLowerCase()));
+            const takenBy = new Map(); // index in have -> required heading
+            const hitOf = new Map(); // required heading -> index in have
+            for (const req of required) {
+              const i = have.findIndex((s, j) => !takenBy.has(j) && s.heading.toLowerCase() === req.toLowerCase());
+              if (i >= 0) { takenBy.set(i, req); hitOf.set(req, i); }
+            }
+            const candidates = (req) => have.map((_, j) => j).filter((j) => !tplNames.has(have[j].heading.toLowerCase())
+              && words(have[j].heading).some((w) => words(req).some((k) => sameWord(w, k))));
+            // Augmenting-path matching: a heading may take a section from another word match if that one can move to a different section.
+            function claim(req, seen) {
+              for (const j of candidates(req)) {
+                if (seen.has(j)) continue;
+                seen.add(j);
+                if (!takenBy.has(j) || claim(takenBy.get(j), seen)) { takenBy.set(j, req); hitOf.set(req, j); return true; }
+              }
+              return false;
+            }
+            for (const req of required) if (!hitOf.has(req)) claim(req, new Set());
+
             const sectionProblems = [];
             let total = 0;
             for (const req of required) {
-              const keys = words(req);
-              const hit = have.find((s) => s.heading.toLowerCase() === req.toLowerCase())
-                || have.find((s) => words(s.heading).some((w) => keys.some((k) => sameWord(w, k))));
-              if (!hit) { sectionProblems.push(`Missing section "## ${req}".`); continue; }
-              const known = tplLines[req.toLowerCase()] || new Set();
+              if (!hitOf.has(req)) { sectionProblems.push(`Missing section "## ${req}".`); continue; }
+              const hit = have[hitOf.get(req)];
+              const known = tplLines.get(req.toLowerCase()) || new Set();
               const text = hit.content.split('\n')
-                .filter((l) => squash(l) && !known.has(norm(l)))
+                // Fence lines such as "```bash" are markup, not the author's text.
+                .filter((l) => squash(l) && !known.has(norm(l)) && !FENCE.test(l))
                 .map((l) => l.replace(/^\s*[-*+]\s*(\[[ xX]\])?\s*/, ''))
                 .join('\n').trim();
               const n = alnum(text);
