@@ -68,22 +68,27 @@ jobs:
             - [ ] No secrets, PII or customer data in the diff or description
             `;
             const OPTIONAL = /checklist|optional/i;
-            const stripComments = (s) => (s || '').replace(/<!--[\s\S]*?-->/g, '');
+            // GitHub hides everything after an unclosed "<!--", so strip to the end in that case.
+            const stripComments = (s) => (s || '').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
             const squash = (s) => s.replace(/\s+/g, '');
             // Ticking a box the template already has adds no evidence, so compare boxes as unticked.
             const norm = (s) => squash(s).replace(/^([-*+])\[[xX]\]/, '$1[]');
-            const alnum = (s) => (s.replace(/https?:\/\/\S+/g, '').match(/[\p{L}\p{N}]/gu) || []).length;
+            const letters = (s) => (s.match(/[\p{L}\p{N}]/gu) || []).length;
+            const withoutUrls = (s) => s.replace(/https?:\/\/\S+/g, '');
             const words = (s) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3 && w !== 'and');
             const sameWord = (a, b) => a === b || (Math.min(a.length, b.length) >= 4 && (a.startsWith(b) || b.startsWith(a)));
 
             const FENCE = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+            // The text above the first "##" heading is kept as a section with an empty heading.
+            const TOP = '';
+            const label = (h) => (h === TOP ? 'The text above the first "##" heading' : `Section "## ${h}"`);
 
             // Split markdown into "##" sections: [{ heading, content }]. "#" and "###" headings are not sections.
             // Lines inside a fenced code block stay in the current section, so a "## ..." line in a snippet
             // does not start a new one.
             function sections(md) {
-              const out = [];
-              let cur = null;
+              let cur = { heading: TOP, content: '' };
+              const out = [cur];
               let fence = null;
               for (const line of md.split(/\r?\n/)) {
                 const f = line.match(FENCE);
@@ -95,38 +100,48 @@ jobs:
                   const m = line.match(/^\s{0,3}##\s+(.+?)\s*#*\s*$/);
                   if (m) { cur = { heading: m[1], content: '' }; out.push(cur); continue; }
                 }
-                if (cur) cur.content += line + '\n';
+                cur.content += line + '\n';
               }
               return out;
             }
 
-            // The repo's own template wins, as it does in GitHub's UI.
+            // The repo's own template wins, as it does in GitHub's UI. GitHub matches the file name in any case.
             async function repoTemplate() {
-              const names = ['pull_request_template.md', 'PULL_REQUEST_TEMPLATE.md'];
-              const dirs = ['.github/', '', 'docs/'];
-              for (const dir of dirs) for (const name of names) {
+              const ref = pr.base.repo.default_branch;
+              for (const dir of ['.github', '', 'docs']) {
+                let entries;
                 try {
-                  const { data } = await github.rest.repos.getContent({ owner, repo, path: dir + name, ref: pr.base.repo.default_branch });
-                  if (data && data.content) return { path: dir + name, text: Buffer.from(data.content, 'base64').toString('utf8') };
-                } catch (e) { if (e.status !== 404) throw e; }
+                  ({ data: entries } = await github.rest.repos.getContent({ owner, repo, path: dir, ref }));
+                } catch (e) { if (e.status === 404) continue; throw e; }
+                if (!Array.isArray(entries)) continue;
+                const file = entries.find((e) => e.type === 'file' && /^pull_request_template\.md$/i.test(e.name));
+                if (file) {
+                  const { data } = await github.rest.repos.getContent({ owner, repo, path: file.path, ref });
+                  return { path: file.path, text: Buffer.from(data.content || '', 'base64').toString('utf8') };
+                }
+                const folder = entries.find((e) => e.type === 'dir' && /^pull_request_template$/i.test(e.name));
+                if (folder) return { path: `${folder.path}/`, several: true };
               }
               return null;
             }
 
-            // semantic-release reads the commit type to decide the version. A failed lookup counts as "no".
-            async function usesSemanticRelease() {
+            // semantic-release reads the commit type to decide the version. A failed lookup counts as "not a release repository".
+            async function releaseSetup() {
               const ref = pr.base.ref;
+              const read = async (path) => Buffer.from((await github.rest.repos.getContent({ owner, repo, path, ref })).data.content || '', 'base64').toString('utf8');
               try {
                 const { data: root } = await github.rest.repos.getContent({ owner, repo, path: '', ref });
-                if (!Array.isArray(root)) return false;
+                if (!Array.isArray(root)) return { uses: false };
                 const names = root.map((e) => e.name);
-                if (names.some((n) => /^\.releaserc(\.(json|ya?ml|js|cjs|mjs))?$/.test(n) || /^release\.config\.(js|cjs|mjs|ts)$/.test(n))) return true;
-                if (!names.includes('package.json')) return false;
-                const { data: pkg } = await github.rest.repos.getContent({ owner, repo, path: 'package.json', ref });
-                return /"(semantic-release|@semantic-release\/[^"]+)"/.test(Buffer.from(pkg.content || '', 'base64').toString('utf8'));
+                const config = names.find((n) => /^\.releaserc(\.(json|ya?ml|js|cjs|mjs))?$/.test(n) || /^release\.config\.(js|cjs|mjs|ts)$/.test(n));
+                const pkg = names.includes('package.json') ? await read('package.json') : '';
+                const uses = Boolean(config) || /"(semantic-release|@semantic-release\/[^"]+)"|"release"\s*:\s*\{/.test(pkg);
+                // The conventionalcommits preset reads "!" as a breaking change. The default angular preset does not.
+                const bangOk = /conventionalcommits/.test((config ? await read(config) : '') + pkg);
+                return { uses, bangOk };
               } catch (e) {
                 core.info(`Could not tell whether this repository uses semantic-release: ${e.message}`);
-                return false;
+                return { uses: false };
               }
             }
 
@@ -139,77 +154,104 @@ jobs:
             const typed = new RegExp(`^(${TYPES.join('|')})(\\([^()]+\\))?: \\S`).test(title) || /^Revert "/.test(title);
             if (!typed) {
               const bang = new RegExp(`^(${TYPES.join('|')})(\\([^()]+\\))?!: `).test(title);
-              const msg = bang
-                ? `The PR title uses "!" after the type. semantic-release's default preset does not read it, so the commit counts as untyped. Drop the "!" and describe the breaking change in a "BREAKING CHANGE:" footer.`
-                : `The PR title has no type. Write it as "type(JIRA-KEY): short description", for example ${EXAMPLE}. Types: ${TYPES.join(', ')}.`;
-              if (await usesSemanticRelease()) {
-                problems.push(`${msg} This repository releases with semantic-release, and a squash merge uses the title as the commit message, so this title would publish nothing.`);
-              } else {
-                core.warning(msg);
+              const release = await releaseSetup();
+              if (!(bang && release.bangOk)) {
+                const msg = bang
+                  ? `The PR title uses "!" after the type. semantic-release's default preset does not read it, so the commit counts as untyped. Drop the "!" and describe the breaking change in a "BREAKING CHANGE:" footer.`
+                  : `The PR title has no type. Write it as "type(JIRA-KEY): short description", for example ${EXAMPLE}. Types: ${TYPES.join(', ')}.`;
+                if (release.uses) {
+                  problems.push(`${msg} This repository releases with semantic-release, and a squash merge uses the title as the commit message, so this title would publish nothing.`);
+                } else {
+                  core.warning(msg);
+                }
               }
             }
             if (!/\b[A-Z][A-Z0-9]+-\d+\b/.test(title)) {
               core.warning(`No Jira key in the PR title. Put it in the scope, for example ${EXAMPLE}.`);
             }
 
+            // On this repository's own PRs, the copy above must match the template file in the same PR.
+            if (repo === '.github') {
+              try {
+                const { data } = await github.rest.repos.getContent({ owner, repo, path: '.github/PULL_REQUEST_TEMPLATE.md', ref: pr.head.sha });
+                if (Buffer.from(data.content || '', 'base64').toString('utf8').trim() !== DEFAULT_TEMPLATE.trim()) {
+                  problems.push('The template copy in .github/workflows/pr-description-check.yml differs from .github/PULL_REQUEST_TEMPLATE.md. Change both in the same PR.');
+                }
+              } catch (e) { if (e.status !== 404) throw e; }
+            }
+
             const tpl = await repoTemplate();
-            const tplSections = sections(stripComments(tpl ? tpl.text : DEFAULT_TEMPLATE));
+            const tplSections = tpl && tpl.several ? [] : sections(stripComments(tpl ? tpl.text : DEFAULT_TEMPLATE));
             // Lines the template already contains do not count as the author's text.
             const tplLines = new Map();
             for (const s of tplSections) tplLines.set(s.heading.toLowerCase(), new Set(s.content.split('\n').map(norm).filter(Boolean)));
-            let required = tplSections.map((s) => s.heading).filter((h) => !OPTIONAL.test(h));
-            if (!required.length) required = sections(stripComments(DEFAULT_TEMPLATE)).map((s) => s.heading).filter((h) => !OPTIONAL.test(h));
-            core.info(`${tpl ? `Using this repository's template ${tpl.path}` : 'Using the organization default template'}: ${required.join(', ')}`);
+            const named = tplSections.map((s) => s.heading).filter((h) => h !== TOP && !OPTIONAL.test(h));
+            // Text the template puts above its first heading, outside comments and headings, has to be filled in too.
+            const top = tplSections.find((s) => s.heading === TOP);
+            const topLine = top ? top.content.split('\n').map((l) => l.trim()).find((l) => l && !/^#{1,6}(\s|$)/.test(l)) : undefined;
+            const required = named.length ? [...(topLine ? [TOP] : []), ...named] : [];
 
-            const have = sections(stripComments(pr.body));
+            if (tpl && tpl.several) {
+              core.warning(`This repository keeps several PR templates in ${tpl.path}, and the check cannot tell which one a PR used, so the description is not checked.`);
+            } else if (!required.length) {
+              core.warning(`This repository's template ${tpl.path} has no required "##" sections, so the description is not checked.`);
+            } else {
+              core.info(`${tpl ? `Using this repository's template ${tpl.path}` : 'Using the organization default template'}: ${required.map((h) => (h === TOP ? '(text above the first heading)' : h)).join(', ')}`);
 
-            // Give each required heading its own section of the description, so one section never counts twice.
-            // Exact names first. Then a section that shares a word with the heading, such as "Testing" for
-            // "Test Plan", unless the section is named after another heading of the template.
-            const tplNames = new Set(tplSections.map((s) => s.heading.toLowerCase()));
-            const takenBy = new Map(); // index in have -> required heading
-            const hitOf = new Map(); // required heading -> index in have
-            for (const req of required) {
-              const i = have.findIndex((s, j) => !takenBy.has(j) && s.heading.toLowerCase() === req.toLowerCase());
-              if (i >= 0) { takenBy.set(i, req); hitOf.set(req, i); }
-            }
-            const candidates = (req) => have.map((_, j) => j).filter((j) => !tplNames.has(have[j].heading.toLowerCase())
-              && words(have[j].heading).some((w) => words(req).some((k) => sameWord(w, k))));
-            // Augmenting-path matching: a heading may take a section from another word match if that one can move to a different section.
-            function claim(req, seen) {
-              for (const j of candidates(req)) {
-                if (seen.has(j)) continue;
-                seen.add(j);
-                if (!takenBy.has(j) || claim(takenBy.get(j), seen)) { takenBy.set(j, req); hitOf.set(req, j); return true; }
+              const have = sections(stripComments(pr.body));
+
+              // Give each required heading its own section of the description, so one section never counts twice.
+              // Exact names first. Then a section that shares a word with the heading, such as "Testing" for
+              // "Test Plan", unless the section is named after another heading of the template.
+              const tplNames = new Set(tplSections.map((s) => s.heading.toLowerCase()));
+              const takenBy = new Map(); // index in have -> required heading
+              const hitOf = new Map(); // required heading -> index in have
+              for (const req of required) {
+                const i = have.findIndex((s, j) => !takenBy.has(j) && s.heading.toLowerCase() === req.toLowerCase());
+                if (i >= 0) { takenBy.set(i, req); hitOf.set(req, i); }
               }
-              return false;
-            }
-            for (const req of required) if (!hitOf.has(req)) claim(req, new Set());
+              const candidates = (req) => have.map((_, j) => j).filter((j) => !tplNames.has(have[j].heading.toLowerCase())
+                && words(have[j].heading).some((w) => words(req).some((k) => sameWord(w, k))));
+              // Augmenting-path matching: a heading may take a section from another word match if that one can move to a different section.
+              function claim(req, seen) {
+                for (const j of candidates(req)) {
+                  if (seen.has(j)) continue;
+                  seen.add(j);
+                  if (!takenBy.has(j) || claim(takenBy.get(j), seen)) { takenBy.set(j, req); hitOf.set(req, j); return true; }
+                }
+                return false;
+              }
+              for (const req of required) if (!hitOf.has(req)) claim(req, new Set());
 
-            const sectionProblems = [];
-            let total = 0;
-            for (const req of required) {
-              if (!hitOf.has(req)) { sectionProblems.push(`Missing section "## ${req}".`); continue; }
-              const hit = have[hitOf.get(req)];
-              const known = tplLines.get(req.toLowerCase()) || new Set();
-              const text = hit.content.split('\n')
-                // Fence lines such as "```bash" are markup, not the author's text.
-                .filter((l) => squash(l) && !known.has(norm(l)) && !FENCE.test(l))
-                .map((l) => l.replace(/^\s*[-*+]\s*(\[[ xX]\])?\s*/, ''))
-                .join('\n').trim();
-              const n = alnum(text);
-              total += n;
-              if (n < 3 && !/^\s*(n\/a|none)\s*\.?\s*$/i.test(text)) sectionProblems.push(`Section "## ${hit.heading}" is empty or still the template text.`);
+              const sectionProblems = [];
+              let total = 0;
+              for (const req of required) {
+                if (!hitOf.has(req)) { sectionProblems.push(`Missing section "## ${req}".`); continue; }
+                const hit = have[hitOf.get(req)];
+                const known = tplLines.get(req.toLowerCase()) || new Set();
+                const text = hit.content.split('\n')
+                  // Fence lines such as "```bash" are markup, not the author's text.
+                  .filter((l) => squash(l) && !known.has(norm(l)) && !FENCE.test(l))
+                  .map((l) => l.replace(/^\s*[-*+]\s*(\[[ xX]\])?\s*/, ''))
+                  .join('\n').trim();
+                // A link or a screenshot fills a section, but only written text counts toward the minimum length.
+                total += letters(withoutUrls(text));
+                if (letters(text) < 3 && !/^\s*(n\/a|none)\s*\.?\s*$/i.test(text)) {
+                  sectionProblems.push(req === TOP
+                    ? `${label(req)} is empty or still the template text. The template has "${topLine.length > 80 ? `${topLine.slice(0, 77)}...` : topLine}" there.`
+                    : `${label(hit.heading)} is empty or still the template text.`);
+                }
+              }
+              if (!sectionProblems.length && total < 40) sectionProblems.push('The description is too short. Say what changed and why.');
+              problems.push(...sectionProblems);
             }
-            if (!sectionProblems.length && total < 40) sectionProblems.push('The description is too short. Say what changed and why.');
-            problems.push(...sectionProblems);
 
             if (problems.length) {
               core.setFailed([
                 'This PR does not follow the template:',
                 ...problems.map((p) => `- ${p}`),
                 '',
-                'Edit the title or description, then open this check and click "Re-run jobs". Editing alone does not re-run it.',
+                'Edit the title or description, then open this check and click "Re-run jobs", or push a commit. Editing alone does not re-run it.',
                 'Template and rules: https://github.com/tillhub/.github#readme',
               ].join('\n'));
             } else {

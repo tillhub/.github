@@ -32,6 +32,8 @@ The type matters because a squash merge of a pull request with several commits u
 
 Do not mark a breaking change with `!` after the type, as in `feat!: drop the v1 endpoint`. The default semantic-release preset does not read the `!`, so it treats the commit as untyped and publishes nothing. Instead, add a footer that starts with `BREAKING CHANGE:` to the commit message, for example in the commit message box that GitHub shows when you squash and merge. semantic-release then publishes a major version.
 
+This holds for the default preset. A repository that configures the `conventionalcommits` preset reads the `!`, and the check accepts it there.
+
 ### Using a different template in one repository
 
 Add `.github/pull_request_template.md` to that repository. GitHub then uses it instead of this one. Use `##` headings for its sections, so tooling can tell them apart.
@@ -42,26 +44,29 @@ Add `.github/pull_request_template.md` to that repository. GitHub then uses it i
 
 ### Title
 
-- In a repository that releases with semantic-release, a title without a type fails the check. A repository counts as one when its root has a `.releaserc` or `release.config.*` file, or its `package.json` mentions `semantic-release`. In other repositories a missing type is a warning.
+- In a repository that releases with semantic-release, a title without a type fails the check. A repository counts as one when its root has a `.releaserc` or `release.config.*` file, or its `package.json` mentions `semantic-release` or has a `release` key. In other repositories a missing type is a warning.
 - GitHub's own `Revert "…"` titles pass.
 - A title without a Jira key, such as `UNTIL-1234`, gets a warning, not a failure.
 
 ### Description
 
-- The check uses the repository's own pull request template if it has one, in `.github/`, the root or `docs/`. Otherwise it uses the default template in this repository.
+- The check uses the repository's own pull request template if it has one, in `.github/`, the root or `docs/`, whatever the case of the file name. Otherwise it uses the default template in this repository.
 - Every `##` section of that template must be in the description, except the checklist and sections marked optional. Only `##` headings start a section, and headings inside code blocks are ignored.
+- Text the template puts above its first `##` heading, outside HTML comments and headings, has to be filled in too, such as a `Jira:` line.
 - A heading also counts when it shares a word with the template's heading, so `## Testing` satisfies `## Test Plan`. Each section of the description counts for one template heading only.
-- Each of those sections must hold at least three letters or digits of your own. HTML comments, lines copied unchanged from the template, checkbox markers and the lines that open and close a code block do not count, so ticking a template box on its own leaves the section empty. `None` and `N/A` are accepted.
+- Each of those sections must hold at least three letters or digits of your own. A link or a screenshot counts. HTML comments, everything after an unclosed `<!--`, lines copied unchanged from the template, checkbox markers and the lines that open and close a code block do not count, so ticking a template box on its own leaves the section empty. `None` and `N/A` are accepted.
 - Across those sections there must be at least 40 letters or digits. Links do not count.
 
-The check skips pull requests opened by bots, such as Dependabot, and merge queue runs.
+The check skips pull requests opened by bots, such as Dependabot, and merge queue runs. It also skips the description, with a warning, when the repository's template has no required `##` sections, or when the repository keeps several templates in a `PULL_REQUEST_TEMPLATE/` folder.
 
 ### Running the check again
 
 GitHub runs the check when a pull request is opened or reopened, and when commits are pushed to it. Editing the title or description does not run it again. After you fix them, open the failed check and click **Re-run jobs**. The check always reads the current title and description.
 
+Re-running needs write access to the repository. Without it, push a commit, or ask someone with write access to re-run the check.
+
 ## Changing these defaults
 
 Open a pull request against this repository. A change here affects every repository in the organization, so describe the reason in the PR.
 
-The check keeps its own copy of the default template. When you change `.github/PULL_REQUEST_TEMPLATE.md`, make the same change to the copy in `.github/workflows/pr-description-check.yml` in the same pull request.
+The check keeps its own copy of the default template. When you change `.github/PULL_REQUEST_TEMPLATE.md`, make the same change to the copy in `.github/workflows/pr-description-check.yml` in the same pull request. On this repository's own pull requests, the check fails when the two differ.
